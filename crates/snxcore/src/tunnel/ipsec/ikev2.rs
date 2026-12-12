@@ -118,7 +118,7 @@ impl Ikev2TunnelConnector {
 
         debug!("ESP transport: {}", esp_transport);
 
-        let (service, session, ike_socket) = Self::new_service(&params, &info, esp_transport).await?;
+        let (service, session, ike_socket) = Self::new_service(&params, &info, esp_transport, None).await?;
 
         Ok(Self {
             params,
@@ -142,31 +142,37 @@ impl Ikev2TunnelConnector {
         params: &TunnelParams,
         info: &GatewayInformation,
         esp_transport: TransportType,
+        current_socket: Option<&IkeSocket>,
     ) -> anyhow::Result<(Ikev2Service, Ikev2Session, Option<IkeSocket>)> {
         let identity = auth::new_identity(params, info)?;
 
         let session = Ikev2Session::new(identity, SessionType::Initiator)?;
 
-        let (transport, ike_socket): (Box<dyn IsakmpTransport<Ikev2Message> + Send + Sync>, _) = match esp_transport {
-            TransportType::Tcpt => {
-                let address = util::server_name_with_port(&params.server_name, info.connectivity_info.tcpt_port);
-                let tcpt_address = address.to_socket_addrs()?.next().context("No address!")?;
+        let (transport, ike_socket): (Box<dyn IsakmpTransport<Ikev2Message> + Send + Sync>, _) =
+            match (esp_transport, current_socket) {
+                (TransportType::Tcpt, _) => {
+                    let address = util::server_name_with_port(&params.server_name, info.connectivity_info.tcpt_port);
+                    let tcpt_address = address.to_socket_addrs()?.next().context("No address!")?;
 
-                (
-                    Box::new(TcptTransport::new(TcptDataType::Ike, tcpt_address, session.new_codec())),
-                    None,
-                )
-            }
-            _ => {
-                let address = util::server_name_with_port(&params.server_name, info.connectivity_info.natt_port);
-                let natt_address = address.to_socket_addrs()?.next().context("No address!")?;
+                    (
+                        Box::new(TcptTransport::new(TcptDataType::Ike, tcpt_address, session.new_codec())),
+                        None,
+                    )
+                }
+                (_, Some(current)) => {
+                    let (ike_socket, transport) = current.reuse(esp_transport, session.new_codec());
+                    (Box::new(transport), Some(ike_socket))
+                }
+                (_, None) => {
+                    let address = util::server_name_with_port(&params.server_name, info.connectivity_info.natt_port);
+                    let natt_address = address.to_socket_addrs()?.next().context("No address!")?;
 
-                let (ike_socket, transport) =
-                    IkeSocket::connect(natt_address, esp_transport, session.new_codec()).await?;
+                    let (ike_socket, transport) =
+                        IkeSocket::connect(natt_address, esp_transport, session.new_codec()).await?;
 
-                (Box::new(transport), Some(ike_socket))
-            }
-        };
+                    (Box::new(transport), Some(ike_socket))
+                }
+            };
 
         let service = Ikev2Service::new(transport, session.clone())?;
 
@@ -187,7 +193,8 @@ impl Ikev2TunnelConnector {
             warn!("IKE exchange over UDP failed: {}, retrying over TCPT", error);
 
             let info = self.gateway_connector.get_gateway_information().await?;
-            let (service, session, ike_socket) = Self::new_service(&self.params, &info, TransportType::Tcpt).await?;
+            let (service, session, ike_socket) =
+                Self::new_service(&self.params, &info, TransportType::Tcpt, None).await?;
 
             self.service = service;
             self.session = session;
@@ -436,7 +443,9 @@ impl Ikev2TunnelConnector {
 
     async fn handle_peer_requests(&mut self, timeout: Duration) -> anyhow::Result<()> {
         while let Ok(Some(request)) = self.service.poll_request(timeout).await {
-            match self.service.handle_request(&request).await? {
+            let peer_request = self.service.handle_request(&request).await?;
+            debug!("Peer request received: {:?}", peer_request);
+            match peer_request {
                 PeerRequest::ChildSaRekeyed => self.apply_new_child_sa().await?,
                 PeerRequest::Deleted => {
                     info!("Gateway deleted the SA, disconnecting tunnel");
@@ -531,9 +540,8 @@ impl Ikev2TunnelConnector {
         self.store().save(&data)
     }
 
-    async fn do_restore_session(&mut self) -> anyhow::Result<Arc<TunnelSession>> {
-        let data = self.store().load()?;
-        let office_mode = self.service.load_session(&data)?;
+    async fn do_restore_session(&mut self, data: &[u8]) -> anyhow::Result<Arc<TunnelSession>> {
+        let office_mode = self.service.load_session(data)?;
 
         anyhow::ensure!(!office_mode.ccc_session.is_empty(), "Empty CCC session!");
 
@@ -622,10 +630,12 @@ impl TunnelConnector for Ikev2TunnelConnector {
         // IDi travels in the first IKE_AUTH request, so unlike IKEv1 the gateway never gets a chance to ask for the username later.
         let info = self.gateway_connector.get_gateway_information().await?;
 
-        if self.params.user_name.is_empty()
-            && !info.is_identity_provider_login_type(&self.params.login_type)
-            && !info.is_certificate_login_type(&self.params.login_type, self.params.user_defined_factor.as_deref())
+        let username = if info.is_identity_provider_login_type(&self.params.login_type)
+            || info.is_certificate_login_type(&self.params.login_type, self.params.user_defined_factor.as_deref())
         {
+            // identity_provider or certificate login does not need a username
+            String::new()
+        } else if self.params.user_name.is_empty() {
             self.awaiting_username = true;
 
             return Ok(Arc::new(TunnelSession {
@@ -637,9 +647,9 @@ impl TunnelConnector for Ikev2TunnelConnector {
                 }),
                 username: None,
             }));
-        }
-
-        let username = self.params.user_name.clone();
+        } else {
+            self.params.user_name.clone()
+        };
 
         self.do_authenticate(username).await
     }
@@ -649,7 +659,9 @@ impl TunnelConnector for Ikev2TunnelConnector {
     }
 
     async fn restore_session(&mut self) -> anyhow::Result<Arc<TunnelSession>> {
-        match self.do_restore_session().await {
+        let data = self.store().load()?;
+
+        match self.do_restore_session(&data).await {
             Ok(session) => Ok(session),
             Err(e) => {
                 // whatever went wrong, the saved SA is no longer usable, and the
@@ -657,7 +669,8 @@ impl TunnelConnector for Ikev2TunnelConnector {
                 let _ = self.delete_session().await;
 
                 let info = self.gateway_connector.get_gateway_information().await?;
-                let (service, session, ike_socket) = Self::new_service(&self.params, &info, self.esp_transport).await?;
+                let (service, session, ike_socket) =
+                    Self::new_service(&self.params, &info, self.esp_transport, self.ike_socket.as_ref()).await?;
 
                 self.service = service;
                 self.session = session;
