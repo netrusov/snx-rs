@@ -630,10 +630,12 @@ impl TunnelConnector for Ikev2TunnelConnector {
         // IDi travels in the first IKE_AUTH request, so unlike IKEv1 the gateway never gets a chance to ask for the username later.
         let info = self.gateway_connector.get_gateway_information().await?;
 
-        if self.params.user_name.is_empty()
-            && !info.is_identity_provider_login_type(&self.params.login_type)
-            && !info.is_certificate_login_type(&self.params.login_type, self.params.user_defined_factor.as_deref())
+        let username = if info.is_identity_provider_login_type(&self.params.login_type)
+            || info.is_certificate_login_type(&self.params.login_type, self.params.user_defined_factor.as_deref())
         {
+            // identity_provider or certificate login does not need a username
+            String::new()
+        } else if self.params.user_name.is_empty() {
             self.awaiting_username = true;
 
             return Ok(Arc::new(TunnelSession {
@@ -645,9 +647,9 @@ impl TunnelConnector for Ikev2TunnelConnector {
                 }),
                 username: None,
             }));
-        }
-
-        let username = self.params.user_name.clone();
+        } else {
+            self.params.user_name.clone()
+        };
 
         self.do_authenticate(username).await
     }
